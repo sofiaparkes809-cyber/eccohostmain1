@@ -1,0 +1,31 @@
+uploads = []
+
+[[generated]]
+id = "FJ1xBiCagCyCiKSRj-3qM"
+uri = "file://attached_assets/generated_images/eccohost_reseller_redesign.png"
+type = "image"
+title = "eccohost reseller hosting redesign"
+
+[[generated]]
+id = "V7_wltto71qbCAqBXtKEB"
+uri = "file://attached_assets/generated_images/eccohost_reseller_v2.png"
+type = "image"
+title = "eccohost reseller plans v2"
+
+[[outputs]]
+id = "Yg5W_JRSM8lyBu1SW_0X3"
+uri = "file://attached_assets/generated_images/eccohost_reseller_redesign.png"
+type = "image"
+title = "EccoHost Reseller Hosting — Redesigned Marketing Image"
+
+[[outputs]]
+id = "7arG-cbjxvbh1O5Xj6oDy"
+uri = "file://attached_assets/generated_images/eccohost_reseller_v2.png"
+type = "image"
+title = "EccoHost Reseller Plans — Updated Pricing (Starting Rs 2,000)"
+
+[[outputs]]
+id = "53ulyqIiadQooYP-an5KK"
+uri = "file://docs/admin-dashboard.md"
+type = "text"
+title = "EccoHost Admin Dashboard — Complete Reference"

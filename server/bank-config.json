@@ -1,0 +1,14 @@
+{
+  "methods": [
+    {
+      "id": "pm_1",
+      "name": "Nayapay",
+      "type": "Mobile Wallet",
+      "accountName": "Muzammal Ahmad Sial",
+      "accountNumber": "03406006750",
+      "iban": "",
+      "swift": "",
+      "instructions": "Please pay the amount mentioned on your invoice and contact our support through a ticket or live chat after payment."
+    }
+  ]
+}

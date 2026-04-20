@@ -1,0 +1,6 @@
+{
+  "host": "spg1.cloudpowerdns.com",
+  "token": "GGJFK6GAATAYIP812DUJJ8ZY821N4V4L",
+  "defaultPackage": "Eccohost_Business",
+  "defaultNameservers": "dns1.cloudpowerdns.com,dns2.cloudpowerdns.com"
+}

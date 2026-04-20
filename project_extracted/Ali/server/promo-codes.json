@@ -1,0 +1,10 @@
+{
+  "SAVE20": {
+    "active": true,
+    "code": "SAVE20",
+    "description": "20% off your order",
+    "type": "percent",
+    "usedCount": 0,
+    "value": 10
+  }
+}

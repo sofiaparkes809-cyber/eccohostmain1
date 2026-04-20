@@ -1,0 +1,13 @@
+{
+  "name": "eccohost-wp-agent",
+  "version": "1.0.0",
+  "description": "Eccohost managed WordPress provisioning agent",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^12.0.0"
+  }
+}

@@ -1,0 +1,1664 @@
+import React, { useState, useEffect } from 'react';
+import { useSearchParams, Link } from 'react-router-dom';
+import { auth, db } from '../firebaseConfig';
+import { createUserWithEmailAndPassword, fetchSignInMethodsForEmail, onAuthStateChanged } from 'firebase/auth';
+import { ref, set, get, onValue } from 'firebase/database';
+import { BankTransfer } from '../types';
+import { useContent } from '../context/ContentContext';
+import { useCurrency } from '../context/CurrencyContext';
+
+const COUNTRIES = [
+    'Afghanistan','Albania','Algeria','Andorra','Angola','Argentina','Armenia','Australia','Austria','Azerbaijan',
+    'Bahrain','Bangladesh','Belarus','Belgium','Bolivia','Bosnia and Herzegovina','Brazil','Bulgaria','Cambodia',
+    'Canada','Chile','China','Colombia','Croatia','Cuba','Cyprus','Czech Republic','Denmark','Ecuador','Egypt',
+    'Estonia','Ethiopia','Finland','France','Georgia','Germany','Ghana','Greece','Guatemala','Honduras','Hungary',
+    'India','Indonesia','Iran','Iraq','Ireland','Israel','Italy','Jamaica','Japan','Jordan','Kazakhstan','Kenya',
+    'Kuwait','Latvia','Lebanon','Libya','Lithuania','Luxembourg','Malaysia','Malta','Mexico','Moldova','Morocco',
+    'Nepal','Netherlands','New Zealand','Nigeria','Norway','Oman','Pakistan','Palestine','Panama','Paraguay',
+    'Peru','Philippines','Poland','Portugal','Qatar','Romania','Russia','Saudi Arabia','Serbia','Singapore',
+    'Slovakia','Slovenia','South Africa','South Korea','Spain','Sri Lanka','Sudan','Sweden','Switzerland',
+    'Syria','Taiwan','Tanzania','Thailand','Tunisia','Turkey','Ukraine','United Arab Emirates',
+    'United Kingdom','United States','Uruguay','Uzbekistan','Venezuela','Vietnam','Yemen','Zimbabwe'
+];
+
+const BILLING_LABELS: Record<string, string> = {
+    monthly: 'Monthly',
+    quarterly: 'Quarterly',
+    'semi-annually': 'Semi-Annually',
+    annually: 'Annually',
+};
+
+interface DomainResult {
+    tld: string;
+    domain: string;
+    price: string;
+    status: 'checking' | 'available' | 'unavailable' | 'error';
+}
+
+interface FormData {
+    domain: string;
+    domainAction: 'register' | 'transfer' | 'use-existing';
+    billingCycle: 'monthly' | 'quarterly' | 'semi-annually' | 'annually';
+    firstName: string;
+    lastName: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+    phone: string;
+    company: string;
+    address: string;
+    city: string;
+    country: string;
+    postalCode: string;
+    notes: string;
+}
+
+const checkDomainAvailability = async (domain: string): Promise<'available' | 'unavailable' | 'error'> => {
+    try {
+        const response = await fetch(`https://cloudflare-dns.com/dns-query?name=${domain}&type=SOA`, {
+            headers: { 'Accept': 'application/dns-json' }
+        });
+        if (!response.ok) {
+            const gResponse = await fetch(`https://dns.google/resolve?name=${domain}&type=SOA`);
+            if (gResponse.ok) {
+                const gData = await gResponse.json();
+                if (gData.Status === 0) return 'unavailable';
+                if (gData.Status === 3) return 'available';
+                if (gData.Status === 2 || gData.Status === 5) return 'unavailable';
+            }
+            return 'error';
+        }
+        const data = await response.json();
+        if (data.Status === 0) return 'unavailable';
+        if (data.Status === 2 || data.Status === 5) return 'unavailable';
+        if (data.Status === 3) return 'available';
+        return 'error';
+    } catch {
+        return 'error';
+    }
+};
+
+const OrderWizard: React.FC = () => {
+    const [params] = useSearchParams();
+    const { content } = useContent();
+    const { convertPrice } = useCurrency();
+
+    const isDomainMode = params.get('mode') === 'domain';
+    const domainFromUrl = params.get('domain') || '';
+    const priceFromUrl = parseFloat(params.get('price') || '0');
+    const tldFromUrl = params.get('tld') || '';
+    const actionFromUrl = params.get('action') || '';
+
+    const planName = params.get('plan') || 'Hosting Plan';
+    const monthlyStr = params.get('monthly') || '0';
+    const yearlyStr = params.get('yearly') || '0';
+    const planType = params.get('type') || 'shared';
+    const productId = params.get('productId') || '';
+    const billingParam = params.get('billing') || 'monthly';
+
+    const monthlyPrice = parseFloat(monthlyStr);
+    const yearlyPrice = parseFloat(yearlyStr);
+
+    const tldData: any[] = (content.domains && content.domains.tlds)
+        ? content.domains.tlds
+        : (content.home?.hero?.tlds || []);
+
+    const [step, setStep] = useState(1);
+    const [submitting, setSubmitting] = useState(false);
+    const [error, setError] = useState('');
+    const [orderResult, setOrderResult] = useState<{
+        orderNumber: string;
+        invoiceNumber: string;
+        clientName: string;
+        email: string;
+        dueDate: string;
+        items: { description: string; amount: number }[];
+        total: number;
+    } | null>(null);
+
+    const [domainInput, setDomainInput] = useState('');
+    const [domainSearchError, setDomainSearchError] = useState('');
+    const [domainResults, setDomainResults] = useState<DomainResult[]>([]);
+    const [domainChecking, setDomainChecking] = useState(false);
+    const [selectedDomainPrice, setSelectedDomainPrice] = useState<number>(isDomainMode ? priceFromUrl : 0);
+    const [selectedDomainTld, setSelectedDomainTld] = useState<string>(isDomainMode ? tldFromUrl : '');
+
+    const [promoCode, setPromoCode] = useState('');
+    const [promoData, setPromoData] = useState<{ type: 'percent' | 'fixed'; value: number; description?: string } | null>(null);
+    const [promoError, setPromoError] = useState('');
+    const [promoLoading, setPromoLoading] = useState(false);
+    const [bankConfig, setBankConfig] = useState<BankTransfer | null>(null);
+    const [eppCode, setEppCode] = useState('');
+    const [loggedInUser, setLoggedInUser] = useState<{ uid: string; email: string; clientId: string; name: string } | null>(null);
+    const [authChecked, setAuthChecked] = useState(false);
+
+    useEffect(() => {
+        fetch('/api/bank-config').then(r => r.json()).then(data => {
+            if (data && data.bankName) setBankConfig(data);
+        }).catch(() => {});
+    }, []);
+
+    useEffect(() => {
+        const unsub = onAuthStateChanged(auth, async (user) => {
+            if (user) {
+                const clientId = `client_${user.uid}`;
+                try {
+                    const [clientSnap, bankSnap] = await Promise.all([
+                        get(ref(db, `adminData/clients/${clientId}`)),
+                        get(ref(db, 'adminData/whmConfig/bankTransfer')),
+                    ]);
+                    if (clientSnap.exists()) {
+                        const client = clientSnap.val();
+                        const nameParts = (client.name || '').split(' ');
+                        setLoggedInUser({ uid: user.uid, email: user.email || '', clientId, name: client.name || '' });
+                        setForm(prev => ({
+                            ...prev,
+                            firstName: nameParts[0] || '',
+                            lastName: nameParts.slice(1).join(' ') || '',
+                            email: client.email || user.email || '',
+                            phone: client.phone || '',
+                            company: client.company || '',
+                            address: client.address || '',
+                            city: client.city || '',
+                            country: client.country || 'United States',
+                            postalCode: client.postalCode || '',
+                        }));
+                    }
+                    if (bankSnap.exists()) {
+                        const bankData = bankSnap.val();
+                        if (bankData && bankData.bankName) setBankConfig(bankData);
+                    }
+                } catch {}
+            } else {
+                setLoggedInUser(null);
+            }
+            setAuthChecked(true);
+        });
+        return () => unsub();
+    }, []);
+
+    const applyPromoCode = async () => {
+        const code = promoCode.trim().toUpperCase();
+        if (!code) return;
+        setPromoLoading(true);
+        setPromoError('');
+        setPromoData(null);
+        try {
+            const res = await fetch(`/api/promo/validate?code=${encodeURIComponent(code)}`);
+            const data = await res.json();
+            if (!data.valid) { setPromoError(data.error || 'Invalid promo code.'); return; }
+            setPromoData({ type: data.type, value: data.value, description: data.description });
+        } catch {
+            setPromoError('Could not validate code. Please try again.');
+        } finally {
+            setPromoLoading(false);
+        }
+    };
+
+    const [form, setForm] = useState<FormData>({
+        domain: isDomainMode ? domainFromUrl : '',
+        domainAction: (actionFromUrl === 'transfer' ? 'transfer' : 'register') as FormData['domainAction'],
+        billingCycle: isDomainMode ? 'annually' : (billingParam === 'yearly' ? 'annually' : 'monthly'),
+        firstName: '',
+        lastName: '',
+        email: '',
+        password: '',
+        confirmPassword: '',
+        phone: '',
+        company: '',
+        address: '',
+        city: '',
+        country: 'United States',
+        postalCode: '',
+        notes: '',
+    });
+
+    const hostingPrice = form.billingCycle === 'monthly' ? monthlyPrice : form.billingCycle === 'annually' ? yearlyPrice : monthlyPrice;
+
+    const isYearlyBilling = form.billingCycle === 'annually';
+    const isComDomain = selectedDomainTld === '.com';
+    const domainIsFree = !isDomainMode && form.domainAction === 'register' && isYearlyBilling && isComDomain && selectedDomainPrice > 0;
+    const domainFee = form.domainAction === 'register' && form.domain && selectedDomainPrice > 0 && !domainIsFree
+        ? selectedDomainPrice : 0;
+
+    // Monthly: price = hosting per month (domain shown separately as per year)
+    // Yearly: price = hosting + domain (both same billing period)
+    const price = isYearlyBilling ? hostingPrice + domainFee : hostingPrice;
+
+    // Invoice total = what is actually charged on first payment
+    // Monthly: first month hosting + full year domain (both upfront)
+    // Yearly: hosting year + domain year (or free)
+    const invoiceTotal = price + (!isYearlyBilling && domainFee > 0 ? domainFee : 0);
+
+    const baseTotal = isDomainMode ? selectedDomainPrice : invoiceTotal;
+    const promoDiscount = promoData
+        ? promoData.type === 'percent'
+            ? Math.min(baseTotal, baseTotal * promoData.value / 100)
+            : Math.min(baseTotal, promoData.value)
+        : 0;
+    const finalTotal = Math.max(0, baseTotal - promoDiscount);
+
+    const set$ = (key: keyof FormData, val: string) => setForm(prev => ({ ...prev, [key]: val }));
+
+    const handleDomainSearch = async () => {
+        setDomainSearchError('');
+        setDomainResults([]);
+        if (!domainInput.trim()) return;
+
+        let cleanName = domainInput.replace(/\s+/g, '').toLowerCase().trim();
+        cleanName = cleanName.replace(/^(https?:\/\/)?(www\.)?/, '');
+
+        const validCharsRegex = /^[a-z0-9.-]+$/;
+        if (!validCharsRegex.test(cleanName)) {
+            setDomainSearchError('Domain names can only contain letters (a-z), numbers (0-9), and hyphens (-).');
+            return;
+        }
+        if (cleanName.startsWith('-') || cleanName.endsWith('-')) {
+            setDomainSearchError('Domain names cannot start or end with a hyphen.');
+            return;
+        }
+        if (cleanName.includes('..') || cleanName.startsWith('.')) {
+            setDomainSearchError('Invalid domain format.');
+            return;
+        }
+
+        setDomainInput(cleanName);
+        setDomainChecking(true);
+
+        const dotIndex = cleanName.lastIndexOf('.');
+        const hasExtension = dotIndex !== -1 && dotIndex < cleanName.length - 1;
+        let sld = cleanName;
+        let userExtension = '';
+
+        if (hasExtension) {
+            sld = cleanName.substring(0, dotIndex);
+            userExtension = cleanName.substring(dotIndex);
+        }
+
+        if (!sld) {
+            setDomainSearchError('Please enter a valid domain name.');
+            setDomainChecking(false);
+            return;
+        }
+
+        const resultsArr: DomainResult[] = [];
+
+        if (hasExtension) {
+            const adminTld = tldData.find((t: any) => t.extension === userExtension);
+            resultsArr.push({
+                tld: userExtension,
+                domain: cleanName,
+                price: adminTld ? adminTld.price : '',
+                status: 'checking'
+            });
+        }
+
+        tldData.forEach((tld: any) => {
+            if (tld.extension !== userExtension) {
+                resultsArr.push({
+                    tld: tld.extension,
+                    domain: sld + tld.extension,
+                    price: tld.price,
+                    status: 'checking'
+                });
+            }
+        });
+
+        setDomainResults(resultsArr);
+
+        const promises = resultsArr.map(async (item, index) => {
+            await new Promise(r => setTimeout(r, index * 200));
+            const status = await checkDomainAvailability(item.domain);
+            setDomainResults(prev => prev.map(r => r.domain === item.domain ? { ...r, status } : r));
+        });
+
+        await Promise.all(promises);
+        setDomainChecking(false);
+    };
+
+    const selectDomain = (domain: string, price: string, tld: string) => {
+        set$('domain', domain);
+        set$('domainAction', 'register');
+        const priceNum = parseFloat((price || '0').replace(/[^0-9.]/g, '')) || 0;
+        setSelectedDomainPrice(priceNum);
+        setSelectedDomainTld(tld);
+    };
+
+    const clearDomain = () => {
+        set$('domain', '');
+        setSelectedDomainPrice(0);
+        setSelectedDomainTld('');
+    };
+
+    const handleDomainSubmit = async () => {
+        setSubmitting(true);
+        setError('');
+        try {
+            let uid: string;
+            let clientId: string;
+            if (loggedInUser) {
+                uid = loggedInUser.uid;
+                clientId = loggedInUser.clientId;
+            } else {
+                const cred = await createUserWithEmailAndPassword(auth, form.email, form.password);
+                uid = cred.user.uid;
+                clientId = `client_${uid}`;
+                await set(ref(db, `adminData/clients/${clientId}`), {
+                    id: clientId,
+                    name: `${form.firstName} ${form.lastName}`,
+                    email: form.email,
+                    phone: form.phone,
+                    company: form.company,
+                    address: form.address,
+                    city: form.city,
+                    country: form.country,
+                    postalCode: form.postalCode,
+                    status: 'active',
+                    createdAt: Date.now(),
+                    notes: form.notes,
+                });
+            }
+
+            const invoiceSnap = await get(ref(db, 'adminData/invoices'));
+            const invoiceCount = invoiceSnap.exists() ? Object.keys(invoiceSnap.val()).length : 0;
+            const invoiceNumber = `INV-${String(invoiceCount + 1).padStart(4, '0')}`;
+            const invoiceId = `inv_${Date.now()}`;
+
+            const orderSnap = await get(ref(db, 'adminData/orders'));
+            const orderCount = orderSnap.exists() ? Object.keys(orderSnap.val()).length : 0;
+            const orderNumber = `ORD-${String(orderCount + 1).padStart(4, '0')}`;
+            const orderId = `order_${Date.now()}`;
+
+            const dueDate = new Date();
+            dueDate.setDate(dueDate.getDate() + 7);
+
+            const domainActionLabel = form.domainAction === 'transfer' ? 'Transfer' : 'Registration';
+            const domainInvoiceItems: any[] = [{ description: `Domain ${domainActionLabel}: ${form.domain} (1 Year)`, amount: selectedDomainPrice }];
+            if (promoData && promoDiscount > 0) {
+                domainInvoiceItems.push({ description: `Promo Discount (${promoCode.toUpperCase()})`, amount: -promoDiscount });
+            }
+
+            await set(ref(db, `adminData/invoices/${invoiceId}`), {
+                id: invoiceId,
+                invoiceNumber,
+                clientId,
+                clientName: `${form.firstName} ${form.lastName}`,
+                total: finalTotal,
+                status: 'unpaid',
+                dueDate: dueDate.toISOString().split('T')[0],
+                paidDate: '',
+                notes: `Domain ${domainActionLabel}: ${form.domain}${promoData ? ` | Promo: ${promoCode.toUpperCase()} (-${convertPrice('$' + promoDiscount.toFixed(2))})` : ''}`,
+                items: domainInvoiceItems,
+                createdAt: Date.now(),
+            });
+
+            await set(ref(db, `adminData/orders/${orderId}`), {
+                id: orderId,
+                orderNumber,
+                planName: `Domain: ${form.domain}`,
+                planType: 'domain',
+                price: finalTotal,
+                billingCycle: 'annually',
+                domain: form.domain,
+                domainAction: form.domainAction,
+                ...(form.domainAction === 'transfer' ? { eppCode } : {}),
+                ...(promoData ? { promoCode: promoCode.toUpperCase(), promoDiscount } : {}),
+                clientId,
+                firstName: form.firstName,
+                lastName: form.lastName,
+                email: form.email,
+                phone: form.phone,
+                company: form.company,
+                address: form.address,
+                city: form.city,
+                country: form.country,
+                postalCode: form.postalCode,
+                notes: form.notes,
+                status: 'pending',
+                invoiceId,
+                createdAt: Date.now(),
+            });
+
+            const today = new Date();
+            const expiry = new Date(today);
+            expiry.setFullYear(expiry.getFullYear() + 1);
+            const fmt = (d: Date) => d.toISOString().split('T')[0];
+            const newDomainEppCode = Math.random().toString(36).substring(2, 10).toUpperCase() + '-' + Math.random().toString(36).substring(2, 6).toUpperCase();
+            const domainId = `dom_${Date.now()}`;
+            await set(ref(db, `adminData/domains/${domainId}`), {
+                id: domainId,
+                domain: form.domain,
+                clientId,
+                clientName: `${form.firstName} ${form.lastName}`,
+                registrar: 'Eccohost',
+                registrationDate: fmt(today),
+                expiryDate: fmt(expiry),
+                nameservers: 'ns1.eccohost.com, ns2.eccohost.com, ns3.eccohost.com, ns4.eccohost.com',
+                ns1: 'ns1.eccohost.com',
+                ns2: 'ns2.eccohost.com',
+                ns3: 'ns3.eccohost.com',
+                ns4: 'ns4.eccohost.com',
+                status: 'pending',
+                autoRenew: true,
+                locked: true,
+                whoisPrivacy: false,
+                eppCode: newDomainEppCode,
+                dnsRecords: {},
+                orderId,
+                notes: `Registered via order ${orderNumber}`,
+                createdAt: Date.now(),
+            });
+
+            setOrderResult({
+                orderNumber,
+                invoiceNumber,
+                clientName: `${form.firstName} ${form.lastName}`,
+                email: form.email,
+                dueDate: dueDate.toISOString().split('T')[0],
+                items: domainInvoiceItems,
+                total: finalTotal,
+            });
+            setStep(5);
+        } catch (err: any) {
+            const msgs: Record<string, string> = {
+                'auth/email-already-in-use': 'An account with this email already exists. Please log in from the Client Area.',
+                'auth/weak-password': 'Password must be at least 6 characters.',
+                'auth/invalid-email': 'Please enter a valid email address.',
+            };
+            setError(msgs[err.code] || err.message || 'Something went wrong. Please try again.');
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const nextStep = async () => {
+        setError('');
+        if (step === 1) {
+            if (!form.domain.trim()) { setError('Please enter or select a domain name.'); return; }
+            if (loggedInUser && isDomainMode) { setStep(3); return; }
+        }
+        if (step === 2 && loggedInUser && !isDomainMode) { setStep(4); return; }
+        const accountStep = isDomainMode ? 2 : 3;
+        if (step === accountStep && !loggedInUser) {
+            if (!form.firstName.trim() || !form.lastName.trim()) { setError('First and last name are required.'); return; }
+            if (!form.email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) { setError('Please enter a valid email address.'); return; }
+            if (form.password.length < 8) { setError('Password must be at least 8 characters.'); return; }
+            if (form.password !== form.confirmPassword) { setError('Passwords do not match.'); return; }
+            if (!form.address.trim() || !form.city.trim() || !form.postalCode.trim()) { setError('Address, city, and postal code are required.'); return; }
+            try {
+                const methods = await fetchSignInMethodsForEmail(auth, form.email);
+                if (methods.length > 0) {
+                    setError('An account with this email already exists. Please sign in from the Client Area.');
+                    return;
+                }
+            } catch {
+                // If the check fails, proceed — the actual create call will surface the error
+            }
+        }
+        setStep(s => s + 1);
+    };
+
+    const handleSubmit = async () => {
+        setSubmitting(true);
+        setError('');
+        try {
+            let uid: string;
+            let clientId: string;
+            if (loggedInUser) {
+                uid = loggedInUser.uid;
+                clientId = loggedInUser.clientId;
+            } else {
+                const cred = await createUserWithEmailAndPassword(auth, form.email, form.password);
+                uid = cred.user.uid;
+                clientId = `client_${uid}`;
+                await set(ref(db, `adminData/clients/${clientId}`), {
+                    id: clientId,
+                    name: `${form.firstName} ${form.lastName}`,
+                    email: form.email,
+                    phone: form.phone,
+                    company: form.company,
+                    address: form.address,
+                    city: form.city,
+                    country: form.country,
+                    postalCode: form.postalCode,
+                    status: 'active',
+                    createdAt: Date.now(),
+                    notes: form.notes,
+                });
+            }
+
+            const invoiceSnap = await get(ref(db, 'adminData/invoices'));
+            const invoiceCount = invoiceSnap.exists() ? Object.keys(invoiceSnap.val()).length : 0;
+            const invoiceNumber = `INV-${String(invoiceCount + 1).padStart(4, '0')}`;
+            const invoiceId = `inv_${Date.now()}`;
+
+            const orderSnap = await get(ref(db, 'adminData/orders'));
+            const orderCount = orderSnap.exists() ? Object.keys(orderSnap.val()).length : 0;
+            const orderNumber = `ORD-${String(orderCount + 1).padStart(4, '0')}`;
+            const orderId = `order_${Date.now()}`;
+
+            const dueDate = new Date();
+            dueDate.setDate(dueDate.getDate() + 7);
+            const dueDateStr = dueDate.toISOString().split('T')[0];
+
+            const invoiceItems: { description: string; amount: number }[] = [
+                { description: `${planName} — ${BILLING_LABELS[form.billingCycle]} plan`, amount: hostingPrice },
+            ];
+            if (form.domainAction === 'register' && form.domain && selectedDomainPrice > 0) {
+                if (domainIsFree) {
+                    invoiceItems.push({ description: `Domain Registration (${form.domain}) — FREE with annual plan`, amount: 0 });
+                } else {
+                    invoiceItems.push({ description: `Domain Registration (${form.domain})`, amount: domainFee });
+                }
+            }
+            if (promoData && promoDiscount > 0) {
+                invoiceItems.push({ description: `Promo Discount (${promoCode.toUpperCase()})`, amount: -promoDiscount });
+            }
+
+            await set(ref(db, `adminData/invoices/${invoiceId}`), {
+                id: invoiceId,
+                invoiceNumber,
+                clientId,
+                clientName: `${form.firstName} ${form.lastName}`,
+                total: finalTotal,
+                status: 'unpaid',
+                dueDate: dueDateStr,
+                paidDate: '',
+                notes: `Order ${orderNumber} — ${planName} (${BILLING_LABELS[form.billingCycle]})${promoData ? ` | Promo: ${promoCode.toUpperCase()} (-${convertPrice('$' + promoDiscount.toFixed(2))})` : ''}`,
+                items: invoiceItems,
+                createdAt: Date.now(),
+            });
+
+            await set(ref(db, `adminData/orders/${orderId}`), {
+                id: orderId,
+                orderNumber,
+                planName,
+                planType,
+                productId: productId || '',
+                price: finalTotal,
+                hostingPrice,
+                domainPrice: domainFee,
+                billingCycle: form.billingCycle,
+                domain: form.domain,
+                domainAction: form.domainAction,
+                ...(promoData ? { promoCode: promoCode.toUpperCase(), promoDiscount } : {}),
+                clientId,
+                firstName: form.firstName,
+                lastName: form.lastName,
+                email: form.email,
+                phone: form.phone,
+                company: form.company,
+                address: form.address,
+                city: form.city,
+                country: form.country,
+                postalCode: form.postalCode,
+                notes: form.notes,
+                status: 'pending',
+                invoiceId,
+                createdAt: Date.now(),
+            });
+
+            if (form.domainAction === 'register' && form.domain) {
+                const today = new Date();
+                const expiry = new Date(today);
+                expiry.setFullYear(expiry.getFullYear() + 1);
+                const formatDate = (d: Date) => d.toISOString().split('T')[0];
+                const generatedEppCode = Math.random().toString(36).substring(2, 10).toUpperCase() + '-' + Math.random().toString(36).substring(2, 6).toUpperCase();
+                const domainId = `dom_${Date.now()}`;
+                await set(ref(db, `adminData/domains/${domainId}`), {
+                    id: domainId,
+                    domain: form.domain,
+                    clientId,
+                    clientName: `${form.firstName} ${form.lastName}`,
+                    registrar: 'Eccohost',
+                    registrationDate: formatDate(today),
+                    expiryDate: formatDate(expiry),
+                    nameservers: 'ns1.eccohost.com, ns2.eccohost.com, ns3.eccohost.com, ns4.eccohost.com',
+                    ns1: 'ns1.eccohost.com',
+                    ns2: 'ns2.eccohost.com',
+                    ns3: 'ns3.eccohost.com',
+                    ns4: 'ns4.eccohost.com',
+                    status: 'pending',
+                    autoRenew: true,
+                    locked: true,
+                    whoisPrivacy: false,
+                    eppCode: generatedEppCode,
+                    dnsRecords: {},
+                    orderId,
+                    notes: `Registered via order ${orderNumber}`,
+                    createdAt: Date.now(),
+                });
+            }
+
+            const serviceId = `svc_${Date.now() + 2}`;
+            const svcStart = new Date();
+            const svcExpiry = new Date(svcStart);
+            if (form.billingCycle === 'monthly') svcExpiry.setMonth(svcExpiry.getMonth() + 1);
+            else if (form.billingCycle === 'quarterly') svcExpiry.setMonth(svcExpiry.getMonth() + 3);
+            else if (form.billingCycle === 'semi-annually') svcExpiry.setMonth(svcExpiry.getMonth() + 6);
+            else svcExpiry.setFullYear(svcExpiry.getFullYear() + 1);
+            await set(ref(db, `adminData/services/${serviceId}`), {
+                id: serviceId,
+                clientId,
+                clientName: `${form.firstName} ${form.lastName}`,
+                planName,
+                domain: form.domain,
+                price: hostingPrice,
+                billingCycle: form.billingCycle,
+                status: 'pending',
+                startDate: svcStart.toISOString().split('T')[0],
+                expiryDate: svcExpiry.toISOString().split('T')[0],
+                productId: productId || '',
+                notes: `Order ${orderNumber}`,
+                createdAt: Date.now() + 2,
+            });
+
+            setOrderResult({
+                orderNumber,
+                invoiceNumber,
+                clientName: `${form.firstName} ${form.lastName}`,
+                email: form.email,
+                dueDate: dueDateStr,
+                items: invoiceItems,
+                total: finalTotal,
+            });
+            setStep(4);
+        } catch (err: any) {
+            const msgs: Record<string, string> = {
+                'auth/email-already-in-use': 'An account with this email already exists. Please log in from the Client Area.',
+                'auth/weak-password': 'Password must be at least 6 characters.',
+                'auth/invalid-email': 'Please enter a valid email address.',
+            };
+            setError(msgs[err.code] || err.message || 'Something went wrong. Please try again.');
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    const typeLabel: Record<string, string> = {
+        shared: 'Shared Hosting', wordpress: 'WordPress Hosting', vps: 'VPS Hosting',
+        cloud: 'Cloud Hosting', reseller: 'Reseller Hosting', dedicated: 'Dedicated Server', other: 'Hosting',
+    };
+
+    const DOMAIN_OPTIONS = [
+        { id: 'register' as const, icon: 'fa-globe', title: 'Register a New Domain', desc: 'Search and register a brand new domain name' },
+        { id: 'transfer' as const, icon: 'fa-exchange-alt', title: 'Transfer a Domain', desc: 'Transfer your existing domain from another registrar' },
+        { id: 'use-existing' as const, icon: 'fa-link', title: 'Use an Existing Domain', desc: "I'll update my DNS to point to your servers" },
+    ];
+
+    const InputClass = "w-full border border-gray-200 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/10 bg-gray-50 focus:bg-white transition-all";
+    const LabelClass = "block text-xs font-bold text-gray-600 mb-1.5 uppercase tracking-wider";
+
+    return (
+        <div className="min-h-screen bg-gray-50 flex flex-col">
+            <header className="bg-secondary shadow-lg flex-shrink-0">
+                <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between">
+                    <Link to="/" className="flex items-center gap-2">
+                        <div className="w-8 h-8 bg-primary rounded-lg flex items-center justify-center">
+                            <i className="fas fa-server text-white text-sm"></i>
+                        </div>
+                        <span className="font-bold text-white text-lg">Eccohost</span>
+                    </Link>
+                    {!orderResult && (
+                        <div className="flex items-center gap-1.5">
+                            {(loggedInUser
+                                ? (isDomainMode ? [1, 3] : [1, 2, 4])
+                                : (isDomainMode ? [1, 2, 3] : [1, 2, 3, 4])
+                            ).map((s, idx, arr) => (
+                                <React.Fragment key={s}>
+                                    <div className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold transition-all ${step >= s ? 'bg-primary text-white' : 'bg-white/10 text-white/50'}`}>
+                                        {step > s ? <i className="fas fa-check text-[10px]"></i> : idx + 1}
+                                    </div>
+                                    {idx < arr.length - 1 && <div className={`w-8 h-0.5 ${step > s ? 'bg-primary' : 'bg-white/20'}`} />}
+                                </React.Fragment>
+                            ))}
+                        </div>
+                    )}
+                    <Link to="/client-area" className="text-white/70 hover:text-white text-sm transition-colors">
+                        <i className="fas fa-user mr-1.5"></i>Sign In
+                    </Link>
+                </div>
+            </header>
+
+            <div className="flex-1 max-w-5xl mx-auto w-full px-4 py-8">
+                {!orderResult && (
+                    <div className="flex flex-col lg:flex-row gap-6">
+                        <div className="flex-1 min-w-0">
+
+                            {step === 1 && isDomainMode && (
+                                <div className="space-y-5">
+                                    <div>
+                                        <h2 className="text-2xl font-extrabold text-gray-800">{form.domainAction === 'transfer' ? 'Domain Transfer' : 'Domain Registration'}</h2>
+                                        <p className="text-gray-500 text-sm mt-1">{form.domainAction === 'transfer' ? 'Provide your domain name and EPP transfer code to begin the transfer' : 'Confirm your domain and proceed to account setup'}</p>
+                                    </div>
+                                    {form.domain ? (
+                                        <div className="bg-white rounded-2xl border border-gray-200 p-6 space-y-4">
+                                            <div className="flex items-center gap-4">
+                                                <div className={`w-12 h-12 ${form.domainAction === 'transfer' ? 'bg-orange-50' : 'bg-primary/10'} rounded-xl flex items-center justify-center flex-shrink-0`}>
+                                                    <i className={`fas ${form.domainAction === 'transfer' ? 'fa-exchange-alt text-orange-500' : 'fa-globe text-primary'} text-xl`}></i>
+                                                </div>
+                                                <div className="flex-1 min-w-0">
+                                                    <p className="font-extrabold text-xl text-gray-800 truncate">{form.domain}</p>
+                                                    <p className="text-sm text-gray-500">{form.domainAction === 'transfer' ? 'Domain Transfer Request' : '1 Year Registration'}</p>
+                                                </div>
+                                                <div className="text-right flex-shrink-0">
+                                                    {selectedDomainPrice > 0 ? (
+                                                        <p className="text-2xl font-extrabold text-gray-800">{convertPrice(`$${selectedDomainPrice.toFixed(2)}`)}<span className="text-sm text-gray-400 font-normal ml-1">/yr</span></p>
+                                                    ) : (
+                                                        <p className="text-lg font-bold text-gray-600">Price on request</p>
+                                                    )}
+                                                </div>
+                                            </div>
+                                            {form.domainAction !== 'transfer' && (
+                                                <div className="border-t border-gray-100 pt-3 flex items-center gap-2">
+                                                    <i className="fas fa-check-circle text-green-500 text-sm"></i>
+                                                    <span className="text-sm text-green-700 font-semibold">Domain available for registration</span>
+                                                    <button onClick={clearDomain} className="ml-auto text-xs text-gray-400 hover:text-red-500 transition-colors">
+                                                        <i className="fas fa-times mr-1"></i>Change
+                                                    </button>
+                                                </div>
+                                            )}
+                                            {form.domainAction === 'transfer' && (
+                                                <div className="border-t border-gray-100 pt-4 space-y-3">
+                                                    <div>
+                                                        <label className={LabelClass}>Domain Name <span className="text-red-500">*</span></label>
+                                                        <input value={form.domain} onChange={e => set$('domain', e.target.value.toLowerCase().trim())}
+                                                            placeholder="yourdomain.com" className={InputClass} />
+                                                    </div>
+                                                    <div>
+                                                        <label className={LabelClass}>EPP / Authorization Code <span className="text-red-500">*</span></label>
+                                                        <input value={eppCode} onChange={e => setEppCode(e.target.value)}
+                                                            placeholder="Enter the EPP code from your current registrar"
+                                                            className={InputClass} />
+                                                        <p className="text-xs text-gray-400 mt-1"><i className="fas fa-info-circle mr-1"></i>The EPP code (Auth code) is provided by your current domain registrar. Check your registrar's control panel or contact their support.</p>
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-4">
+                                            <div>
+                                                <label className={LabelClass}>Search for a Domain</label>
+                                                <div className="flex gap-2">
+                                                    <input
+                                                        value={domainInput}
+                                                        onChange={e => setDomainInput(e.target.value.toLowerCase().replace(/\s/g, ''))}
+                                                        onKeyDown={e => e.key === 'Enter' && handleDomainSearch()}
+                                                        placeholder="yourdomain.com"
+                                                        className={InputClass}
+                                                    />
+                                                    <button onClick={handleDomainSearch} disabled={domainChecking}
+                                                        className="bg-primary hover:bg-primaryDark text-white font-bold px-5 py-3 rounded-xl transition-all whitespace-nowrap disabled:opacity-60">
+                                                        {domainChecking ? <i className="fas fa-spinner fa-spin"></i> : <><i className="fas fa-search mr-1.5"></i>Check</>}
+                                                    </button>
+                                                </div>
+                                                {domainSearchError && <p className="text-red-500 text-xs mt-2"><i className="fas fa-exclamation-circle mr-1"></i>{domainSearchError}</p>}
+                                            </div>
+                                            {domainResults.length > 0 && (
+                                                <div className="space-y-2">
+                                                    {domainResults.map((res, idx) => (
+                                                        <div key={idx} className={`flex items-center justify-between p-3 rounded-xl border transition-all ${res.status === 'available' ? 'border-green-200 bg-green-50' : res.status === 'checking' ? 'border-gray-200 bg-gray-50' : 'border-red-100 bg-red-50/50'}`}>
+                                                            <div className="flex items-center gap-3 min-w-0">
+                                                                {res.status === 'checking' ? <i className="fas fa-spinner fa-spin text-gray-400 text-sm flex-shrink-0"></i> : res.status === 'available' ? <i className="fas fa-check-circle text-green-500 text-sm flex-shrink-0"></i> : <i className="fas fa-times-circle text-red-400 text-sm flex-shrink-0"></i>}
+                                                                <div className="min-w-0">
+                                                                    <span className="font-bold text-gray-800 text-sm block truncate">{res.domain}</span>
+                                                                    {res.status === 'available' && res.price && <span className="text-xs text-green-600 font-semibold">{convertPrice(res.price)}/yr</span>}
+                                                                    {res.status === 'unavailable' && <span className="text-xs text-red-500">Already registered</span>}
+                                                                    {res.status === 'checking' && <span className="text-xs text-gray-400">Checking...</span>}
+                                                                </div>
+                                                            </div>
+                                                            <div className="flex-shrink-0 ml-3">
+                                                                {res.status === 'available' && (
+                                                                    <button onClick={() => selectDomain(res.domain, res.price, res.tld)}
+                                                                        className={`text-xs font-bold px-3 py-1.5 rounded-lg transition-all ${form.domain === res.domain ? 'bg-primary text-white' : 'bg-white border border-green-400 text-green-700 hover:bg-green-50'}`}>
+                                                                        {form.domain === res.domain ? <><i className="fas fa-check mr-1"></i>Selected</> : 'Select'}
+                                                                    </button>
+                                                                )}
+                                                                {res.status === 'unavailable' && <span className="text-xs text-red-400 font-semibold">Taken</span>}
+                                                            </div>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                            {form.domain && (
+                                                <div className="flex items-center gap-2 bg-primary/5 border border-primary/20 rounded-xl px-4 py-2.5">
+                                                    <i className="fas fa-globe text-primary text-sm"></i>
+                                                    <span className="text-sm font-bold text-gray-700">Selected:</span>
+                                                    <span className="text-sm font-bold text-primary">{form.domain}</span>
+                                                    <button onClick={clearDomain} className="ml-auto text-gray-400 hover:text-red-500 transition-colors"><i className="fas fa-times text-xs"></i></button>
+                                                </div>
+                                            )}
+                                            {!form.domain && domainResults.length === 0 && !domainChecking && (
+                                                <p className="text-xs text-gray-400"><i className="fas fa-info-circle mr-1"></i>Enter a domain name and click Check to see availability and pricing.</p>
+                                            )}
+                                        </div>
+                                    )}
+                                    {error && <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-sm"><i className="fas fa-exclamation-triangle mr-2"></i>{error}</div>}
+                                    <button onClick={nextStep} className="w-full bg-primary hover:bg-primaryDark text-white font-bold py-3.5 rounded-xl text-base transition-all shadow-lg shadow-primary/20">
+                                        Continue to Account Details <i className="fas fa-arrow-right ml-2"></i>
+                                    </button>
+                                </div>
+                            )}
+
+                            {step === 1 && !isDomainMode && (
+                                <div className="space-y-5">
+                                    <div>
+                                        <h2 className="text-2xl font-extrabold text-gray-800">Domain Selection</h2>
+                                        <p className="text-gray-500 text-sm mt-1">Choose what you'd like to do with your domain</p>
+                                    </div>
+                                    <div className="grid gap-3">
+                                        {DOMAIN_OPTIONS.map(opt => (
+                                            <button key={opt.id} onClick={() => { set$('domainAction', opt.id); setDomainResults([]); setDomainSearchError(''); }}
+                                                className={`w-full flex items-start gap-4 p-4 rounded-2xl border-2 text-left transition-all ${form.domainAction === opt.id ? 'border-primary bg-primary/5' : 'border-gray-200 bg-white hover:border-gray-300'}`}>
+                                                <div className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 ${form.domainAction === opt.id ? 'bg-primary text-white' : 'bg-gray-100 text-gray-500'}`}>
+                                                    <i className={`fas ${opt.icon}`}></i>
+                                                </div>
+                                                <div className="flex-1">
+                                                    <div className="font-bold text-gray-800">{opt.title}</div>
+                                                    <div className="text-sm text-gray-500 mt-0.5">{opt.desc}</div>
+                                                </div>
+                                                <div className={`w-5 h-5 rounded-full border-2 flex-shrink-0 mt-0.5 flex items-center justify-center ${form.domainAction === opt.id ? 'border-primary bg-primary' : 'border-gray-300'}`}>
+                                                    {form.domainAction === opt.id && <div className="w-2 h-2 rounded-full bg-white"></div>}
+                                                </div>
+                                            </button>
+                                        ))}
+                                    </div>
+
+                                    {form.domainAction === 'register' ? (
+                                        <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-4">
+                                            <div>
+                                                <label className={LabelClass}>Search for a Domain</label>
+                                                <div className="flex gap-2">
+                                                    <input
+                                                        value={domainInput}
+                                                        onChange={e => setDomainInput(e.target.value.toLowerCase().replace(/\s/g, ''))}
+                                                        onKeyDown={e => e.key === 'Enter' && handleDomainSearch()}
+                                                        placeholder="yourdomain.com"
+                                                        className={InputClass}
+                                                    />
+                                                    <button
+                                                        onClick={handleDomainSearch}
+                                                        disabled={domainChecking}
+                                                        className="bg-primary hover:bg-primaryDark text-white font-bold px-5 py-3 rounded-xl transition-all whitespace-nowrap disabled:opacity-60">
+                                                        {domainChecking ? <i className="fas fa-spinner fa-spin"></i> : <><i className="fas fa-search mr-1.5"></i>Check</>}
+                                                    </button>
+                                                </div>
+                                                {domainSearchError && (
+                                                    <p className="text-red-500 text-xs mt-2"><i className="fas fa-exclamation-circle mr-1"></i>{domainSearchError}</p>
+                                                )}
+                                            </div>
+
+                                            {domainResults.length > 0 && (
+                                                <div className="space-y-2">
+                                                    {domainResults.map((res, idx) => (
+                                                        <div key={idx} className={`flex items-center justify-between p-3 rounded-xl border transition-all ${res.status === 'available' ? 'border-green-200 bg-green-50' : res.status === 'checking' ? 'border-gray-200 bg-gray-50' : 'border-red-100 bg-red-50/50'}`}>
+                                                            <div className="flex items-center gap-3 min-w-0">
+                                                                {res.status === 'checking' ? (
+                                                                    <i className="fas fa-spinner fa-spin text-gray-400 text-sm flex-shrink-0"></i>
+                                                                ) : res.status === 'available' ? (
+                                                                    <i className="fas fa-check-circle text-green-500 text-sm flex-shrink-0"></i>
+                                                                ) : (
+                                                                    <i className="fas fa-times-circle text-red-400 text-sm flex-shrink-0"></i>
+                                                                )}
+                                                                <div className="min-w-0">
+                                                                    <span className="font-bold text-gray-800 text-sm block truncate">{res.domain}</span>
+                                                                    {res.status === 'available' && res.price && (
+                                                                        <span className="text-xs text-green-600 font-semibold">{convertPrice(res.price)}/yr</span>
+                                                                    )}
+                                                                    {res.status === 'unavailable' && (
+                                                                        <span className="text-xs text-red-500">Already registered</span>
+                                                                    )}
+                                                                    {res.status === 'checking' && (
+                                                                        <span className="text-xs text-gray-400">Checking...</span>
+                                                                    )}
+                                                                </div>
+                                                            </div>
+                                                            <div className="flex-shrink-0 ml-3">
+                                                                {res.status === 'available' && (
+                                                                    <button
+                                                                        onClick={() => selectDomain(res.domain, res.price, res.tld)}
+                                                                        className={`text-xs font-bold px-3 py-1.5 rounded-lg transition-all ${form.domain === res.domain ? 'bg-primary text-white' : 'bg-white border border-green-400 text-green-700 hover:bg-green-50'}`}>
+                                                                        {form.domain === res.domain ? <><i className="fas fa-check mr-1"></i>Selected</> : 'Select'}
+                                                                    </button>
+                                                                )}
+                                                                {res.status === 'unavailable' && (
+                                                                    <span className="text-xs text-red-400 font-semibold">Taken</span>
+                                                                )}
+                                                            </div>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+
+                                            {form.domain && (
+                                                <div className="space-y-2">
+                                                    <div className="flex items-center gap-2 bg-primary/5 border border-primary/20 rounded-xl px-4 py-2.5">
+                                                        <i className="fas fa-globe text-primary text-sm"></i>
+                                                        <span className="text-sm font-bold text-gray-700">Selected domain:</span>
+                                                        <span className="text-sm font-bold text-primary">{form.domain}</span>
+                                                        <button onClick={clearDomain} className="ml-auto text-gray-400 hover:text-red-500 transition-colors">
+                                                            <i className="fas fa-times text-xs"></i>
+                                                        </button>
+                                                    </div>
+                                                    {selectedDomainPrice > 0 && (
+                                                        domainIsFree ? (
+                                                            <div className="flex items-center gap-2 text-xs text-green-700 bg-green-50 border border-green-200 rounded-lg px-3 py-2">
+                                                                <i className="fas fa-gift text-green-500"></i>
+                                                                <span><span className="font-bold">.com domain is FREE</span> with your annual plan!</span>
+                                                            </div>
+                                                        ) : isYearlyBilling && !isComDomain ? (
+                                                            <div className="flex items-center gap-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                                                                <i className="fas fa-info-circle text-amber-500"></i>
+                                                                <span>Only <strong>.com</strong> domains are free with annual plans. Your {selectedDomainTld} domain will be charged at {convertPrice(`$${selectedDomainPrice.toFixed(2)}`)}.</span>
+                                                            </div>
+                                                        ) : null
+                                                    )}
+                                                </div>
+                                            )}
+
+                                            {domainResults.length === 0 && !domainChecking && (
+                                                <p className="text-xs text-gray-400"><i className="fas fa-info-circle mr-1"></i>Enter a domain name and click Check to see availability and pricing.</p>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <div>
+                                            <label className={LabelClass}>
+                                                {form.domainAction === 'transfer' ? 'Domain Name to Transfer' : 'Your Existing Domain'}
+                                            </label>
+                                            <input
+                                                value={form.domain}
+                                                onChange={e => set$('domain', e.target.value.toLowerCase().replace(/\s/g, ''))}
+                                                placeholder="yourdomain.com"
+                                                className={InputClass}
+                                                onKeyDown={e => e.key === 'Enter' && nextStep()}
+                                            />
+                                            {form.domainAction === 'use-existing' && (
+                                                <p className="text-xs text-gray-400 mt-1.5"><i className="fas fa-info-circle mr-1"></i>You'll need to update your DNS to point to our nameservers after ordering.</p>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    {error && <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-sm"><i className="fas fa-exclamation-triangle mr-2"></i>{error}</div>}
+                                    <button onClick={nextStep} className="w-full bg-primary hover:bg-primaryDark text-white font-bold py-3.5 rounded-xl text-base transition-all shadow-lg shadow-primary/20">
+                                        Continue <i className="fas fa-arrow-right ml-2"></i>
+                                    </button>
+                                </div>
+                            )}
+
+                            {((step === 2 && isDomainMode) || (step === 3 && !isDomainMode)) && loggedInUser && (
+                                <div className="space-y-5">
+                                    <div>
+                                        <h2 className="text-2xl font-extrabold text-gray-800">Your Account</h2>
+                                        <p className="text-gray-500 text-sm mt-1">You are signed in and ready to continue</p>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 flex items-center gap-4">
+                                        <div className="w-12 h-12 bg-primary/10 rounded-full flex items-center justify-center flex-shrink-0">
+                                            <i className="fas fa-user-check text-primary text-xl"></i>
+                                        </div>
+                                        <div>
+                                            <p className="font-bold text-gray-800">{loggedInUser.name || loggedInUser.email}</p>
+                                            <p className="text-sm text-gray-500">{loggedInUser.email}</p>
+                                            <p className="text-xs text-primary mt-0.5 font-medium">Signed in — order will be added to your account</p>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+                            {((step === 2 && isDomainMode) || (step === 3 && !isDomainMode)) && !loggedInUser && (
+                                <div className="space-y-5">
+                                    <div>
+                                        <h2 className="text-2xl font-extrabold text-gray-800">Your Account</h2>
+                                        <p className="text-gray-500 text-sm mt-1">Create your account to manage services and invoices</p>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-4">
+                                        <h3 className="font-bold text-gray-700 text-sm uppercase tracking-wider">Personal Information</h3>
+                                        <div className="grid grid-cols-2 gap-4">
+                                            <div>
+                                                <label className={LabelClass}>First Name *</label>
+                                                <input value={form.firstName} onChange={e => set$('firstName', e.target.value)} placeholder="John" className={InputClass} />
+                                            </div>
+                                            <div>
+                                                <label className={LabelClass}>Last Name *</label>
+                                                <input value={form.lastName} onChange={e => set$('lastName', e.target.value)} placeholder="Smith" className={InputClass} />
+                                            </div>
+                                            <div>
+                                                <label className={LabelClass}>Email Address *</label>
+                                                <input type="email" value={form.email} onChange={e => set$('email', e.target.value)} placeholder="john@example.com" className={InputClass} />
+                                            </div>
+                                            <div>
+                                                <label className={LabelClass}>Phone Number</label>
+                                                <input type="tel" value={form.phone} onChange={e => set$('phone', e.target.value)} placeholder="+1 234 567 8900" className={InputClass} />
+                                            </div>
+                                            <div className="col-span-2">
+                                                <label className={LabelClass}>Company (Optional)</label>
+                                                <input value={form.company} onChange={e => set$('company', e.target.value)} placeholder="Your Company Name" className={InputClass} />
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-4">
+                                        <h3 className="font-bold text-gray-700 text-sm uppercase tracking-wider">Billing Address</h3>
+                                        <div className="grid grid-cols-2 gap-4">
+                                            <div className="col-span-2">
+                                                <label className={LabelClass}>Street Address *</label>
+                                                <input value={form.address} onChange={e => set$('address', e.target.value)} placeholder="123 Main Street" className={InputClass} />
+                                            </div>
+                                            <div>
+                                                <label className={LabelClass}>City *</label>
+                                                <input value={form.city} onChange={e => set$('city', e.target.value)} placeholder="New York" className={InputClass} />
+                                            </div>
+                                            <div>
+                                                <label className={LabelClass}>Postal / ZIP Code *</label>
+                                                <input value={form.postalCode} onChange={e => set$('postalCode', e.target.value)} placeholder="10001" className={InputClass} />
+                                            </div>
+                                            <div className="col-span-2">
+                                                <label className={LabelClass}>Country *</label>
+                                                <select value={form.country} onChange={e => set$('country', e.target.value)} className={`${InputClass} cursor-pointer`}>
+                                                    {COUNTRIES.map(c => <option key={c} value={c}>{c}</option>)}
+                                                </select>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-4">
+                                        <h3 className="font-bold text-gray-700 text-sm uppercase tracking-wider">Account Security</h3>
+                                        <div className="grid grid-cols-2 gap-4">
+                                            <div>
+                                                <label className={LabelClass}>Password *</label>
+                                                <input type="password" value={form.password} onChange={e => set$('password', e.target.value)} placeholder="Min 8 characters" className={InputClass} />
+                                            </div>
+                                            <div>
+                                                <label className={LabelClass}>Confirm Password *</label>
+                                                <input type="password" value={form.confirmPassword} onChange={e => set$('confirmPassword', e.target.value)} placeholder="Repeat password" className={InputClass} />
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5">
+                                        <label className={LabelClass}>Additional Notes</label>
+                                        <textarea value={form.notes} onChange={e => set$('notes', e.target.value)} rows={3}
+                                            placeholder="Any special requirements or notes for your order..."
+                                            className="w-full border border-gray-200 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-primary resize-none bg-gray-50" />
+                                    </div>
+                                    {error && <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-sm"><i className="fas fa-exclamation-triangle mr-2"></i>{error}</div>}
+                                    <div className="flex gap-3">
+                                        <button onClick={() => setStep(isDomainMode ? 1 : 2)} className="px-5 py-3.5 border border-gray-200 rounded-xl font-semibold text-gray-600 hover:bg-gray-50 transition-colors">
+                                            <i className="fas fa-arrow-left mr-2"></i>Back
+                                        </button>
+                                        <button onClick={nextStep} className="flex-1 bg-primary hover:bg-primaryDark text-white font-bold py-3.5 rounded-xl text-base transition-all shadow-lg shadow-primary/20">
+                                            Continue to Payment <i className="fas fa-arrow-right ml-2"></i>
+                                        </button>
+                                    </div>
+                                    <p className="text-center text-xs text-gray-400">
+                                        Already have an account? <Link to="/client-area" className="text-primary font-semibold hover:underline">Sign in here</Link>
+                                    </p>
+                                </div>
+                            )}
+
+                            {step === 3 && isDomainMode && (
+                                <div className="space-y-5">
+                                    <div>
+                                        <h2 className="text-2xl font-extrabold text-gray-800">Review & Payment</h2>
+                                        <p className="text-gray-500 text-sm mt-1">Review your order and see payment instructions</p>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-3">
+                                        <h3 className="font-bold text-gray-700 text-sm uppercase tracking-wider mb-1">Order Summary</h3>
+                                        {[
+                                            { label: 'Domain', value: form.domain },
+                                            { label: 'Action', value: form.domainAction === 'transfer' ? 'Transfer' : 'Register' },
+                                            { label: 'Account', value: `${form.firstName} ${form.lastName} (${form.email})` },
+                                        ].map(row => (
+                                            <div key={row.label} className="flex justify-between text-sm border-b border-gray-50 pb-2 last:border-0">
+                                                <span className="text-gray-500">{row.label}</span>
+                                                <span className="font-semibold text-gray-800 text-right max-w-[60%] break-words">{row.value}</span>
+                                            </div>
+                                        ))}
+                                        <div className="pt-2 border-t border-gray-100 space-y-1.5">
+                                            <div className="flex justify-between text-sm">
+                                                <span className="text-gray-500">Domain fee</span>
+                                                <span className="font-semibold text-gray-800">{convertPrice(`$${selectedDomainPrice.toFixed(2)}`)}/yr</span>
+                                            </div>
+                                            {promoData && promoDiscount > 0 && (
+                                                <div className="flex justify-between text-sm text-green-700">
+                                                    <span>Promo ({promoCode.toUpperCase()})</span>
+                                                    <span className="font-semibold">-{convertPrice(`$${promoDiscount.toFixed(2)}`)}</span>
+                                                </div>
+                                            )}
+                                            <div className="flex justify-between font-bold text-gray-900 pt-1 border-t border-gray-100">
+                                                <span>Total Due</span>
+                                                <span>{convertPrice(`$${finalTotal.toFixed(2)}`)}</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-3">
+                                        <h3 className="font-bold text-gray-700 text-sm uppercase tracking-wider">Promo Code</h3>
+                                        <div className="flex gap-2">
+                                            <input value={promoCode} onChange={e => { setPromoCode(e.target.value.toUpperCase()); setPromoData(null); setPromoError(''); }}
+                                                onKeyDown={e => e.key === 'Enter' && applyPromoCode()}
+                                                placeholder="Enter promo code" className={InputClass} />
+                                            <button onClick={applyPromoCode} disabled={promoLoading || !promoCode.trim()}
+                                                className="px-4 py-2.5 bg-primary hover:bg-primaryDark text-white font-bold rounded-xl text-sm transition-all disabled:opacity-50 whitespace-nowrap">
+                                                {promoLoading ? <i className="fas fa-spinner fa-spin"></i> : 'Apply'}
+                                            </button>
+                                        </div>
+                                        {promoData && <p className="text-green-700 text-sm font-semibold"><i className="fas fa-check-circle mr-1"></i>{promoData.description || `${promoData.type === 'percent' ? `${promoData.value}%` : convertPrice(`$${promoData.value.toFixed(2)}`)} discount applied!`}</p>}
+                                        {promoError && <p className="text-red-500 text-sm"><i className="fas fa-times-circle mr-1"></i>{promoError}</p>}
+                                    </div>
+                                    {bankConfig ? (
+                                        <div className="bg-blue-50 border border-blue-200 rounded-2xl p-5 space-y-3">
+                                            <div className="flex items-center gap-3">
+                                                <div className="w-9 h-9 bg-blue-100 rounded-xl flex items-center justify-center flex-shrink-0">
+                                                    <i className="fas fa-university text-blue-600"></i>
+                                                </div>
+                                                <div>
+                                                    <h3 className="font-bold text-blue-900">Bank Transfer Instructions</h3>
+                                                    <p className="text-blue-600 text-xs">Transfer the exact amount to complete your order</p>
+                                                </div>
+                                            </div>
+                                            <div className="bg-white rounded-xl border border-blue-200 p-4 space-y-2 text-sm">
+                                                {[
+                                                    { label: 'Bank Name', value: bankConfig.bankName },
+                                                    { label: 'Account Name', value: bankConfig.accountName },
+                                                    { label: 'Account Number', value: bankConfig.accountNumber },
+                                                    ...(bankConfig.iban ? [{ label: 'IBAN', value: bankConfig.iban }] : []),
+                                                    ...(bankConfig.swift ? [{ label: 'SWIFT / BIC', value: bankConfig.swift }] : []),
+                                                    { label: 'Currency', value: bankConfig.currency || 'USD' },
+                                                    { label: 'Amount', value: `${bankConfig.currency || 'USD'} ${finalTotal.toFixed(2)}` },
+                                                ].map(row => (
+                                                    <div key={row.label} className="flex justify-between border-b border-blue-50 pb-2 last:border-0">
+                                                        <span className="text-gray-500">{row.label}</span>
+                                                        <span className="font-semibold text-gray-800 text-right">{row.value}</span>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                            {bankConfig.instructions && (
+                                                <div className="bg-blue-100 rounded-xl px-4 py-3 text-xs text-blue-800">
+                                                    <i className="fas fa-info-circle mr-1.5"></i>{bankConfig.instructions}
+                                                </div>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5">
+                                            <div className="flex items-start gap-3">
+                                                <i className="fas fa-info-circle text-amber-500 mt-0.5"></i>
+                                                <div>
+                                                    <p className="font-semibold text-amber-800 text-sm">Payment Instructions</p>
+                                                    <p className="text-amber-700 text-sm mt-1">After placing your order, our team will contact you with payment instructions within 24 hours.</p>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    )}
+                                    {error && <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-sm"><i className="fas fa-exclamation-triangle mr-2"></i>{error}</div>}
+                                    <div className="flex gap-3">
+                                        <button onClick={() => setStep(loggedInUser ? 1 : 2)} className="px-5 py-3.5 border border-gray-200 rounded-xl font-semibold text-gray-600 hover:bg-gray-50 transition-colors">
+                                            <i className="fas fa-arrow-left mr-2"></i>Back
+                                        </button>
+                                        <button onClick={handleDomainSubmit} disabled={submitting}
+                                            className="flex-1 bg-primary hover:bg-primaryDark disabled:opacity-60 text-white font-bold py-3.5 rounded-xl text-base transition-all shadow-lg shadow-primary/20">
+                                            {submitting ? <><i className="fas fa-spinner fa-spin mr-2"></i>Processing...</> : <><i className="fas fa-lock mr-2"></i>Place Order — {convertPrice(`$${finalTotal.toFixed(2)}`)}</>}
+                                        </button>
+                                    </div>
+                                    <p className="text-center text-xs text-gray-400">
+                                        <i className="fas fa-shield-alt mr-1 text-green-500"></i>
+                                        By placing this order you agree to our Terms of Service. Payment is due upon confirmation.
+                                    </p>
+                                </div>
+                            )}
+
+                            {step === 2 && !isDomainMode && (
+                                <div className="space-y-5">
+                                    <div>
+                                        <h2 className="text-2xl font-extrabold text-gray-800">Billing Term</h2>
+                                        <p className="text-gray-500 text-sm mt-1">Select how often you'd like to be billed</p>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-3">
+                                        <h3 className="font-bold text-gray-700 text-sm uppercase tracking-wider mb-3">Billing Cycle</h3>
+                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                            {(['monthly', 'quarterly', 'semi-annually', 'annually'] as const).map(cycle => {
+                                                const cycleHostingPrice = cycle === 'annually' ? yearlyPrice : monthlyPrice;
+                                                const cycleIsYearly = cycle === 'annually';
+                                                const cycleDomainFree = form.domainAction === 'register' && cycleIsYearly && isComDomain && selectedDomainPrice > 0;
+                                                const cycleDomainFee = form.domainAction === 'register' && form.domain && selectedDomainPrice > 0 && !cycleDomainFree ? selectedDomainPrice : 0;
+                                                // Yearly: total = hosting + domain (same period). Monthly: show hosting only (domain separate per year)
+                                                const cycleDisplayPrice = cycleIsYearly ? cycleHostingPrice + cycleDomainFee : cycleHostingPrice;
+                                                return (
+                                                    <button key={cycle} onClick={() => setForm(p => ({ ...p, billingCycle: cycle }))}
+                                                        className={`p-3 rounded-xl border-2 text-center transition-all ${form.billingCycle === cycle ? 'border-primary bg-primary/5' : 'border-gray-200 hover:border-gray-300'}`}>
+                                                        <div className="font-bold text-xs text-gray-500 uppercase">{BILLING_LABELS[cycle]}</div>
+                                                        <div className="font-bold text-gray-800 mt-1">{convertPrice(`$${cycleDisplayPrice.toFixed(2)}`)}</div>
+                                                        <div className="text-[10px] text-gray-400 mt-0.5">{cycleIsYearly ? '/yr' : '/mo'}</div>
+                                                        {cycleDomainFree && <div className="text-[10px] text-green-600 font-semibold">+FREE .com</div>}
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                        {!isYearlyBilling && form.domainAction === 'register' && domainFee > 0 && (
+                                            <p className="text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-2">
+                                                <i className="fas fa-info-circle mr-1"></i>
+                                                Domain registration ({form.domain}) billed annually at {convertPrice(`$${domainFee.toFixed(2)}`)}. Switch to <strong>Annual</strong> billing for a free .com domain.
+                                            </p>
+                                        )}
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-3">
+                                        <h3 className="font-bold text-gray-700 text-sm uppercase tracking-wider mb-1">Order Summary</h3>
+                                        {[
+                                            { label: 'Plan', value: planName },
+                                            { label: 'Type', value: typeLabel[planType] || planType },
+                                            { label: 'Billing', value: BILLING_LABELS[form.billingCycle] },
+                                            ...(form.domain ? [{ label: 'Domain', value: form.domain }] : []),
+                                            { label: 'Domain Action', value: form.domainAction === 'register' ? 'Register New' : form.domainAction === 'transfer' ? 'Transfer' : 'Use Existing' },
+                                        ].map(row => (
+                                            <div key={row.label} className="flex justify-between text-sm border-b border-gray-50 pb-2 last:border-0">
+                                                <span className="text-gray-500">{row.label}</span>
+                                                <span className="font-semibold text-gray-800 text-right max-w-[60%] break-words">{row.value}</span>
+                                            </div>
+                                        ))}
+                                        <div className="pt-2 border-t border-gray-100 space-y-1.5 mt-1">
+                                            <div className="flex justify-between text-sm">
+                                                <span className="text-gray-500">Hosting</span>
+                                                <span className="font-semibold text-gray-800">{convertPrice(`$${hostingPrice.toFixed(2)}`)} <span className="text-gray-400 text-xs">/{isYearlyBilling ? 'yr' : 'mo'}</span></span>
+                                            </div>
+                                            {form.domainAction === 'register' && form.domain && selectedDomainPrice > 0 && (
+                                                <div className="flex justify-between text-sm">
+                                                    <span className="text-gray-500">Domain ({form.domain})</span>
+                                                    {domainIsFree ? (
+                                                        <span className="font-semibold text-green-600"><span className="line-through text-gray-300 mr-1">{convertPrice(`$${selectedDomainPrice.toFixed(2)}`)}</span>FREE/yr</span>
+                                                    ) : (
+                                                        <span className="font-semibold text-gray-800">{convertPrice(`$${domainFee.toFixed(2)}`)} <span className="text-gray-400 text-xs">/yr</span></span>
+                                                    )}
+                                                </div>
+                                            )}
+                                            {!isYearlyBilling && domainFee > 0 ? (
+                                                <div className="flex justify-between text-sm font-bold text-gray-900 pt-1 border-t border-gray-100">
+                                                    <span>Due today</span>
+                                                    <span>{convertPrice(`$${invoiceTotal.toFixed(2)}`)}</span>
+                                                </div>
+                                            ) : (
+                                                <div className="flex justify-between text-sm font-bold text-gray-900 pt-1 border-t border-gray-100">
+                                                    <span>Total</span>
+                                                    <span>{convertPrice(`$${price.toFixed(2)}`)} / {isYearlyBilling ? 'yr' : 'mo'}</span>
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+                                    {error && <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-sm"><i className="fas fa-exclamation-triangle mr-2"></i>{error}</div>}
+                                    <div className="flex gap-3">
+                                        <button onClick={() => setStep(1)} className="px-5 py-3.5 border border-gray-200 rounded-xl font-semibold text-gray-600 hover:bg-gray-50 transition-colors">
+                                            <i className="fas fa-arrow-left mr-2"></i>Back
+                                        </button>
+                                        <button onClick={() => loggedInUser ? setStep(4) : setStep(3)}
+                                            className="flex-1 bg-primary hover:bg-primaryDark text-white font-bold py-3.5 rounded-xl text-base transition-all shadow-lg shadow-primary/20">
+                                            {loggedInUser ? <>Continue to Payment <i className="fas fa-arrow-right ml-2"></i></> : <>Continue to Account Details <i className="fas fa-arrow-right ml-2"></i></>}
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+
+                            {step === 4 && !isDomainMode && (
+                                <div className="space-y-5">
+                                    <div>
+                                        <h2 className="text-2xl font-extrabold text-gray-800">Review & Payment</h2>
+                                        <p className="text-gray-500 text-sm mt-1">Review your order and see payment instructions</p>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-3">
+                                        <h3 className="font-bold text-gray-700 text-sm uppercase tracking-wider mb-1">Order Summary</h3>
+                                        {[
+                                            { label: 'Plan', value: planName },
+                                            { label: 'Billing', value: BILLING_LABELS[form.billingCycle] },
+                                            { label: 'Domain', value: form.domain },
+                                            { label: 'Domain Action', value: form.domainAction === 'register' ? 'Register New' : form.domainAction === 'transfer' ? 'Transfer' : 'Use Existing' },
+                                            { label: 'Account', value: `${form.firstName} ${form.lastName} (${form.email})` },
+                                        ].map(row => (
+                                            <div key={row.label} className="flex justify-between text-sm border-b border-gray-50 pb-2 last:border-0">
+                                                <span className="text-gray-500">{row.label}</span>
+                                                <span className="font-semibold text-gray-800 text-right max-w-[60%] break-words">{row.value}</span>
+                                            </div>
+                                        ))}
+                                        <div className="pt-2 border-t border-gray-100 space-y-1.5">
+                                            <div className="flex justify-between text-sm">
+                                                <span className="text-gray-500">Hosting</span>
+                                                <span className="font-semibold text-gray-800">{convertPrice(`$${hostingPrice.toFixed(2)}`)} <span className="text-gray-400 text-xs">/{isYearlyBilling ? 'yr' : 'mo'}</span></span>
+                                            </div>
+                                            {form.domainAction === 'register' && form.domain && selectedDomainPrice > 0 && (
+                                                <div className="flex justify-between text-sm">
+                                                    <span className="text-gray-500">Domain ({form.domain})</span>
+                                                    {domainIsFree
+                                                        ? <span className="font-semibold text-green-600"><span className="line-through text-gray-300 mr-1">{convertPrice(`$${selectedDomainPrice.toFixed(2)}`)}</span>FREE/yr</span>
+                                                        : <span className="font-semibold text-gray-800">{convertPrice(`$${domainFee.toFixed(2)}`)} <span className="text-gray-400 text-xs">/yr</span></span>
+                                                    }
+                                                </div>
+                                            )}
+                                            {promoData && promoDiscount > 0 && (
+                                                <div className="flex justify-between text-sm text-green-700">
+                                                    <span>Promo ({promoCode.toUpperCase()})</span>
+                                                    <span className="font-semibold">-{convertPrice(`$${promoDiscount.toFixed(2)}`)}</span>
+                                                </div>
+                                            )}
+                                            <div className="flex justify-between font-bold text-gray-900 pt-1 border-t border-gray-100">
+                                                <span>Total Due</span>
+                                                <span>{convertPrice(`$${finalTotal.toFixed(2)}`)}</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-3">
+                                        <h3 className="font-bold text-gray-700 text-sm uppercase tracking-wider">Promo Code</h3>
+                                        <div className="flex gap-2">
+                                            <input value={promoCode} onChange={e => { setPromoCode(e.target.value.toUpperCase()); setPromoData(null); setPromoError(''); }}
+                                                onKeyDown={e => e.key === 'Enter' && applyPromoCode()}
+                                                placeholder="Enter promo code" className={InputClass} />
+                                            <button onClick={applyPromoCode} disabled={promoLoading || !promoCode.trim()}
+                                                className="px-4 py-2.5 bg-primary hover:bg-primaryDark text-white font-bold rounded-xl text-sm transition-all disabled:opacity-50 whitespace-nowrap">
+                                                {promoLoading ? <i className="fas fa-spinner fa-spin"></i> : 'Apply'}
+                                            </button>
+                                        </div>
+                                        {promoData && <p className="text-green-700 text-sm font-semibold"><i className="fas fa-check-circle mr-1"></i>{promoData.description || `${promoData.type === 'percent' ? `${promoData.value}%` : convertPrice(`$${promoData.value.toFixed(2)}`)} discount applied!`}</p>}
+                                        {promoError && <p className="text-red-500 text-sm"><i className="fas fa-times-circle mr-1"></i>{promoError}</p>}
+                                    </div>
+                                    {bankConfig ? (
+                                        <div className="bg-blue-50 border border-blue-200 rounded-2xl p-5 space-y-3">
+                                            <div className="flex items-center gap-3">
+                                                <div className="w-9 h-9 bg-blue-100 rounded-xl flex items-center justify-center flex-shrink-0">
+                                                    <i className="fas fa-university text-blue-600"></i>
+                                                </div>
+                                                <div>
+                                                    <h3 className="font-bold text-blue-900">Bank Transfer Instructions</h3>
+                                                    <p className="text-blue-600 text-xs">Transfer the exact amount to complete your order</p>
+                                                </div>
+                                            </div>
+                                            <div className="bg-white rounded-xl border border-blue-200 p-4 space-y-2 text-sm">
+                                                {[
+                                                    { label: 'Bank Name', value: bankConfig.bankName },
+                                                    { label: 'Account Name', value: bankConfig.accountName },
+                                                    { label: 'Account Number', value: bankConfig.accountNumber },
+                                                    ...(bankConfig.iban ? [{ label: 'IBAN', value: bankConfig.iban }] : []),
+                                                    ...(bankConfig.swift ? [{ label: 'SWIFT / BIC', value: bankConfig.swift }] : []),
+                                                    { label: 'Currency', value: bankConfig.currency || 'USD' },
+                                                    { label: 'Amount', value: `${bankConfig.currency || 'USD'} ${finalTotal.toFixed(2)}` },
+                                                ].map(row => (
+                                                    <div key={row.label} className="flex justify-between border-b border-blue-50 pb-2 last:border-0">
+                                                        <span className="text-gray-500">{row.label}</span>
+                                                        <span className="font-semibold text-gray-800 text-right">{row.value}</span>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                            {bankConfig.instructions && (
+                                                <div className="bg-blue-100 rounded-xl px-4 py-3 text-xs text-blue-800">
+                                                    <i className="fas fa-info-circle mr-1.5"></i>{bankConfig.instructions}
+                                                </div>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5">
+                                            <div className="flex items-start gap-3">
+                                                <i className="fas fa-info-circle text-amber-500 mt-0.5"></i>
+                                                <div>
+                                                    <p className="font-semibold text-amber-800 text-sm">Payment Instructions</p>
+                                                    <p className="text-amber-700 text-sm mt-1">After placing your order, our team will contact you with payment instructions within 24 hours.</p>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    )}
+                                    {error && <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-sm"><i className="fas fa-exclamation-triangle mr-2"></i>{error}</div>}
+                                    <div className="flex gap-3">
+                                        <button onClick={() => setStep(loggedInUser ? 2 : 3)} className="px-5 py-3.5 border border-gray-200 rounded-xl font-semibold text-gray-600 hover:bg-gray-50 transition-colors">
+                                            <i className="fas fa-arrow-left mr-2"></i>Back
+                                        </button>
+                                        <button onClick={handleSubmit} disabled={submitting}
+                                            className="flex-1 bg-primary hover:bg-primaryDark disabled:opacity-60 text-white font-bold py-3.5 rounded-xl text-base transition-all shadow-lg shadow-primary/20">
+                                            {submitting ? <><i className="fas fa-spinner fa-spin mr-2"></i>Processing...</> : <><i className="fas fa-lock mr-2"></i>Place Order — {convertPrice(`$${finalTotal.toFixed(2)}`)}</>}
+                                        </button>
+                                    </div>
+                                    <p className="text-center text-xs text-gray-400">
+                                        <i className="fas fa-shield-alt mr-1 text-green-500"></i>
+                                        By placing this order you agree to our Terms of Service. Payment is due upon confirmation.
+                                    </p>
+                                </div>
+                            )}
+                        </div>
+
+                        <div className="lg:w-72 xl:w-80 flex-shrink-0">
+                            <div className="bg-secondary text-white rounded-2xl p-6 sticky top-6">
+                                <div className="flex items-center gap-3 mb-5 pb-5 border-b border-white/10">
+                                    <div className="w-10 h-10 bg-primary rounded-xl flex items-center justify-center">
+                                        <i className={`fas ${isDomainMode ? 'fa-globe' : planType === 'wordpress' ? 'fab fa-wordpress' : planType === 'vps' ? 'fa-microchip' : planType === 'cloud' ? 'fa-cloud' : planType === 'reseller' ? 'fa-sitemap' : 'fa-server'} text-white`}></i>
+                                    </div>
+                                    <div>
+                                        <div className="font-bold text-lg leading-tight">{isDomainMode ? (form.domainAction === 'transfer' ? 'Domain Transfer' : 'Domain Registration') : planName}</div>
+                                        <div className="text-white/60 text-sm">{isDomainMode ? '1 Year' : typeLabel[planType] || 'Hosting'}</div>
+                                    </div>
+                                </div>
+                                <div className="space-y-2.5 mb-5 text-sm">
+                                    {!isDomainMode && <div className="flex justify-between">
+                                        <span className="text-white/60">Hosting</span>
+                                        <span className="font-semibold">
+                                            {convertPrice(`$${hostingPrice.toFixed(2)}`)}
+                                            <span className="text-white/40 text-xs ml-1">/{isYearlyBilling ? 'yr' : 'mo'}</span>
+                                        </span>
+                                    </div>}
+                                    {form.domain && form.domainAction === 'register' && selectedDomainPrice > 0 && (
+                                        <div className="flex justify-between">
+                                            <span className="text-white/60 truncate mr-2 max-w-[110px]">{form.domain}</span>
+                                            {domainIsFree ? (
+                                                <span className="font-semibold text-primary text-xs">
+                                                    <span className="line-through text-white/30 mr-1">{convertPrice(`$${selectedDomainPrice.toFixed(2)}`)}</span>FREE/yr
+                                                </span>
+                                            ) : (
+                                                <span className="font-semibold">
+                                                    {convertPrice(`$${selectedDomainPrice.toFixed(2)}`)}
+                                                    <span className="text-white/40 text-xs ml-1">/yr</span>
+                                                </span>
+                                            )}
+                                        </div>
+                                    )}
+                                    {form.domain && form.domainAction !== 'register' && (
+                                        <div className="flex justify-between">
+                                            <span className="text-white/60">Domain</span>
+                                            <span className="font-semibold truncate ml-2 max-w-[140px]">{form.domain}</span>
+                                        </div>
+                                    )}
+                                    {!isYearlyBilling && form.domainAction === 'register' && domainFee > 0 && (
+                                        <div className="text-white/40 text-xs bg-white/5 rounded-lg px-3 py-2 mt-1">
+                                            <i className="fas fa-info-circle mr-1"></i>Domain billed annually; hosting billed monthly
+                                        </div>
+                                    )}
+                                    {isYearlyBilling && form.domainAction === 'register' && !form.domain && (
+                                        <div className="text-white/40 text-xs mt-1">
+                                            <i className="fas fa-gift mr-1 text-primary/60"></i>Register a .com domain free with this plan
+                                        </div>
+                                    )}
+                                </div>
+                                <div className="border-t border-white/10 pt-4 mb-5">
+                                    {!isYearlyBilling && domainFee > 0 ? (
+                                        <div className="space-y-1.5">
+                                            <div className="flex justify-between text-sm">
+                                                <span className="text-white/50">Hosting</span>
+                                                <span className="font-semibold">{convertPrice(`$${hostingPrice.toFixed(2)}`)}<span className="text-white/40 text-xs">/mo</span></span>
+                                            </div>
+                                            <div className="flex justify-between text-sm">
+                                                <span className="text-white/50">Domain</span>
+                                                <span className="font-semibold">{convertPrice(`$${domainFee.toFixed(2)}`)}<span className="text-white/40 text-xs">/yr</span></span>
+                                            </div>
+                                            <div className="flex justify-between text-sm pt-1 border-t border-white/10">
+                                                <span className="text-white/60">Due today</span>
+                                                <div className="text-2xl font-extrabold">{convertPrice(`$${invoiceTotal.toFixed(2)}`)}</div>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div>
+                                            {promoData && promoDiscount > 0 && (
+                                                <div className="flex justify-between text-sm mb-2">
+                                                    <span className="text-primary text-xs font-medium"><i className="fas fa-tag mr-1"></i>{promoCode.toUpperCase()}</span>
+                                                    <span className="text-primary font-semibold">-{convertPrice(`$${promoDiscount.toFixed(2)}`)}</span>
+                                                </div>
+                                            )}
+                                            <div className="flex justify-between items-end">
+                                                <span className="text-white/60 text-sm">Total</span>
+                                                <div className="text-right">
+                                                    {promoData && promoDiscount > 0 && (
+                                                        <div className="text-white/30 text-sm line-through">{isDomainMode ? convertPrice(`$${selectedDomainPrice.toFixed(2)}`) : convertPrice(`$${price.toFixed(2)}`)}</div>
+                                                    )}
+                                                    <div className="text-3xl font-extrabold">{convertPrice(`$${finalTotal.toFixed(2)}`)}</div>
+                                                    <div className="text-white/50 text-xs">per {isYearlyBilling ? 'year' : 'month'}</div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                                <ul className="space-y-2 text-sm text-white/70">
+                                    <li className="flex items-center gap-2"><i className="fas fa-shield-alt text-primary text-xs"></i>30-day money-back guarantee</li>
+                                    <li className="flex items-center gap-2"><i className="fas fa-lock text-primary text-xs"></i>Secure account setup</li>
+                                    <li className="flex items-center gap-2"><i className="fas fa-headset text-primary text-xs"></i>24/7 support included</li>
+                                </ul>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {orderResult && (
+                    <div className="max-w-4xl mx-auto py-10">
+                        {/* Header */}
+                        <div className="text-center mb-8">
+                            <div className="w-16 h-16 bg-primary/10 rounded-full flex items-center justify-center mx-auto mb-4">
+                                <i className="fas fa-check-circle text-primary text-3xl"></i>
+                            </div>
+                            <h2 className="text-3xl font-extrabold text-gray-800 mb-2">Order Placed Successfully!</h2>
+                            <p className="text-gray-500">
+                                {isDomainMode
+                                    ? (form.domainAction === 'transfer' ? 'Your domain transfer request has been submitted. We will process it within 1–3 business days.' : 'Your domain registration has been submitted. It will be active within 24–48 hours.')
+                                    : "Thank you for your order. We'll have your hosting set up shortly."}
+                            </p>
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+                            {/* Invoice Summary */}
+                            <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
+                                <div className="bg-gray-50 border-b border-gray-200 px-6 py-4 flex items-center justify-between">
+                                    <div>
+                                        <p className="font-extrabold text-gray-800 text-lg">Invoice</p>
+                                        <p className="text-xs text-gray-400 mt-0.5">{orderResult.invoiceNumber}</p>
+                                    </div>
+                                    <button onClick={() => window.print()} className="text-xs text-gray-500 hover:text-gray-800 border border-gray-200 rounded-lg px-3 py-1.5 transition-colors">
+                                        <i className="fas fa-print mr-1.5"></i>Print
+                                    </button>
+                                </div>
+                                <div className="px-6 py-4 space-y-3 border-b border-gray-100">
+                                    {[
+                                        { label: 'Order Number', value: orderResult.orderNumber },
+                                        { label: 'Invoice Number', value: orderResult.invoiceNumber },
+                                        { label: 'Billed To', value: orderResult.clientName },
+                                        { label: 'Email', value: orderResult.email },
+                                        { label: 'Issue Date', value: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) },
+                                        { label: 'Due Date', value: new Date(orderResult.dueDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) },
+                                    ].map(row => (
+                                        <div key={row.label} className="flex justify-between text-sm">
+                                            <span className="text-gray-400">{row.label}</span>
+                                            <span className="font-semibold text-gray-800 text-right max-w-[60%] break-words">{row.value}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                                <div className="px-6 py-4 space-y-2">
+                                    <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">Items</p>
+                                    {orderResult.items.map((item, i) => (
+                                        <div key={i} className="flex justify-between text-sm border-b border-gray-50 pb-2 last:border-0">
+                                            <span className="text-gray-600 flex-1 pr-4">{item.description}</span>
+                                            <span className={`font-semibold flex-shrink-0 ${item.amount < 0 ? 'text-green-600' : 'text-gray-800'}`}>
+                                                {item.amount < 0 ? `-${convertPrice(`$${Math.abs(item.amount).toFixed(2)}`)}` : convertPrice(`$${item.amount.toFixed(2)}`)}
+                                            </span>
+                                        </div>
+                                    ))}
+                                    <div className="flex justify-between text-base font-extrabold text-gray-900 pt-2 border-t border-gray-200 mt-2">
+                                        <span>Total Due</span>
+                                        <span className="text-primary">{convertPrice(`$${orderResult.total.toFixed(2)}`)}</span>
+                                    </div>
+                                </div>
+                                <div className="px-6 py-3 bg-amber-50 border-t border-amber-100 flex items-center gap-2">
+                                    <i className="fas fa-clock text-amber-500 text-xs"></i>
+                                    <p className="text-xs text-amber-700">Status: <strong>Unpaid</strong> — payment pending confirmation</p>
+                                </div>
+                            </div>
+
+                            {/* Payment Instructions */}
+                            <div className="space-y-4">
+                                {bankConfig ? (
+                                    <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
+                                        <div className="bg-primary px-6 py-4">
+                                            <p className="font-extrabold text-white text-lg flex items-center gap-2">
+                                                <i className="fas fa-university"></i>Payment Instructions
+                                            </p>
+                                            <p className="text-white/80 text-xs mt-1">Transfer the amount below to complete your order</p>
+                                        </div>
+                                        <div className="px-6 py-4 bg-primary/5 border-b border-gray-100">
+                                            <p className="text-sm text-gray-500">Amount to transfer</p>
+                                            <p className="text-3xl font-extrabold text-gray-900 mt-0.5">
+                                                {bankConfig.currency || 'USD'} {orderResult.total.toFixed(2)}
+                                            </p>
+                                            <p className="text-xs text-gray-400 mt-1">Use <strong className="text-gray-700">{orderResult.orderNumber}</strong> as your payment reference</p>
+                                        </div>
+                                        <div className="px-6 py-4 space-y-3">
+                                            <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">Bank Details</p>
+                                            {[
+                                                { label: 'Bank Name', value: bankConfig.bankName },
+                                                { label: 'Account Name', value: bankConfig.accountName },
+                                                { label: 'Account Number', value: bankConfig.accountNumber },
+                                                ...(bankConfig.iban ? [{ label: 'IBAN', value: bankConfig.iban }] : []),
+                                                ...(bankConfig.swift ? [{ label: 'SWIFT / BIC', value: bankConfig.swift }] : []),
+                                                { label: 'Currency', value: bankConfig.currency || 'USD' },
+                                            ].map(row => (
+                                                <div key={row.label} className="flex justify-between text-sm border-b border-gray-50 pb-2 last:border-0">
+                                                    <span className="text-gray-400">{row.label}</span>
+                                                    <span className="font-semibold text-gray-800 text-right">{row.value}</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                        {bankConfig.instructions && (
+                                            <div className="px-6 py-3 bg-blue-50 border-t border-blue-100">
+                                                <p className="text-xs text-blue-700"><i className="fas fa-info-circle mr-1.5"></i>{bankConfig.instructions}</p>
+                                            </div>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <div className="bg-white rounded-2xl border border-gray-200 p-6">
+                                        <div className="flex items-center gap-3 mb-3">
+                                            <div className="w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center flex-shrink-0">
+                                                <i className="fas fa-university text-gray-400"></i>
+                                            </div>
+                                            <div>
+                                                <p className="font-bold text-gray-700">Payment Details</p>
+                                                <p className="text-xs text-gray-400">Will be shared via email</p>
+                                            </div>
+                                        </div>
+                                        <p className="text-sm text-gray-500">Our team will send payment instructions to <strong>{orderResult.email}</strong> shortly. Please check your inbox.</p>
+                                    </div>
+                                )}
+
+                                {/* What's Next */}
+                                <div className="bg-white rounded-2xl border border-gray-200 p-5">
+                                    <p className="font-bold text-gray-700 mb-3 text-sm">What happens next?</p>
+                                    <div className="space-y-3">
+                                        {[
+                                            { icon: 'fa-money-bill-wave', color: 'text-green-500', text: `Complete your bank transfer of ${bankConfig ? `${bankConfig.currency || 'USD'} ${orderResult.total.toFixed(2)}` : `$${orderResult.total.toFixed(2)}`}` },
+                                            { icon: 'fa-envelope-open-text', color: 'text-blue-500', text: 'We will send a confirmation email once payment is received' },
+                                            { icon: 'fa-server', color: 'text-purple-500', text: isDomainMode ? 'Your domain will be registered/transferred within 24–48 hours' : 'Your hosting account will be set up and credentials emailed to you' },
+                                        ].map((step, i) => (
+                                            <div key={i} className="flex items-start gap-3 text-sm">
+                                                <div className={`w-7 h-7 rounded-full bg-gray-50 flex items-center justify-center flex-shrink-0 ${step.color}`}>
+                                                    <i className={`fas ${step.icon} text-xs`}></i>
+                                                </div>
+                                                <p className="text-gray-600 leading-snug pt-0.5">{step.text}</p>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="text-center">
+                            <p className="text-sm text-gray-400 mb-4">A copy of this invoice has been sent to <strong className="text-gray-600">{orderResult.email}</strong></p>
+                            <Link to="/client-area" className="inline-block bg-primary hover:bg-primaryDark text-white font-bold px-10 py-4 rounded-xl transition-all shadow-lg shadow-primary/20">
+                                Go to Client Area <i className="fas fa-arrow-right ml-2"></i>
+                            </Link>
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+};
+
+export default OrderWizard;
